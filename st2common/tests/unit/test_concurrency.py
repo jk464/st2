@@ -14,13 +14,19 @@
 
 """
 Tests for the wsgi_server() compatibility wrapper, which has to work with whichever
-concurrency library is configured.
+concurrency library is configured, with and without TLS.
 """
 
 import http.client
+import os
+import ssl
 import unittest
 
 from st2common.util import concurrency
+from st2tests.fixtures.ssl_certs.fixture import FIXTURE_PATH as CERTS_FIXTURES_PATH
+
+CERT_FILE = os.path.join(CERTS_FIXTURES_PATH, "server", "server_certificate.pem")
+KEY_FILE = os.path.join(CERTS_FIXTURES_PATH, "server", "private_key.pem")
 
 
 def app(environ, start_response):
@@ -50,8 +56,16 @@ class WSGIServerTestCase(unittest.TestCase):
         )
         concurrency.sleep(0.1)
 
-    def _get(self):
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+    def _get(self, https):
+        if https:
+            context = ssl.create_default_context()
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            conn = http.client.HTTPSConnection(
+                "127.0.0.1", self.port, timeout=10, context=context
+            )
+        else:
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         try:
             conn.request("GET", "/")
             response = conn.getresponse()
@@ -61,9 +75,21 @@ class WSGIServerTestCase(unittest.TestCase):
 
     def test_http(self):
         self._start()
-        self.assertEqual(self._get(), (200, b"ok"))
+        self.assertEqual(self._get(https=False), (200, b"ok"))
 
     def test_http_custom_pool(self):
         pool = concurrency.get_green_pool_class()(10)
         self._start(custom_pool=pool)
-        self.assertEqual(self._get(), (200, b"ok"))
+        self.assertEqual(self._get(https=False), (200, b"ok"))
+
+    def test_https(self):
+        # The listening socket is a plain socket, the server does the TLS handshake
+        self._start(certfile=CERT_FILE, keyfile=KEY_FILE)
+        self.assertEqual(self._get(https=True), (200, b"ok"))
+
+    def test_https_rejects_plain_http(self):
+        self._start(certfile=CERT_FILE, keyfile=KEY_FILE)
+        with self.assertRaises((http.client.HTTPException, OSError)):
+            self._get(https=False)
+        # a client speaking the wrong protocol must not take the server down
+        self.assertEqual(self._get(https=True), (200, b"ok"))
